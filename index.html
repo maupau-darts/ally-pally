@@ -249,8 +249,10 @@
 
     <script>
         // ============================================================
-        // KONSTANTEN & APP-ZUSTAND
+        // KONSTANTEN, FIREBASE-ANBINDUNG & APP-ZUSTAND
         // ============================================================
+        const FIREBASE_DB_URL = 'https://ally-pally-tipprunde-default-rtdb.europe-west1.firebasedatabase.app';
+        const FIREBASE_NODE = 'allyPallyMatches';
         const STORAGE_KEY = 'allyPallyTipprunde_v9';
         const SESSION_ROLE_KEY = 'allyPallyRole_v9';
         const YES_NO_OPTIONS = ['Ja', 'Nein'];
@@ -258,173 +260,261 @@
         let activeRole = 'maurice';
         let isRoleLocked = false;
         let matches = [];
+        let lastSyncedJson = '';
+        let firebaseSyncTimer = null;
         let activeFilters = {
             maurice: 'all',
             johann: 'all',
             admin: 'all'
         };
-        let isNewMatchOpen = false;
-        let isImportOpen = false;
 
-        // Strikt isolierte unbestätigte Vorauswahl pro Benutzer
-        const drafts = {
+        // Temporäre Entwürfe vor dem verbindlichen Einloggen
+        let drafts = {
             maurice: {},
             johann: {}
         };
-        const adminDrafts = {};
+        let adminDrafts = {};
 
-        // Aufklapp-Zustand pro Bereich getrennt gespeichert (standardmäßig alle Partien eingeklappt)
-        const expandedMatches = {
+        // Ein-/Ausklapp-Zustand strikt getrennt nach Ansicht (alle starten eingeklappt)
+        let expandedMatches = {
             maurice: {},
             johann: {},
             admin: {}
         };
 
-        // Cross-Tab Synchronisation
+        let isNewMatchFormOpen = false;
+        let isImportBoxOpen = false;
+
         let broadcastChannel = null;
         try {
-            if (typeof BroadcastChannel !== 'undefined') {
-                broadcastChannel = new BroadcastChannel('ally_pally_sync_v9');
-                broadcastChannel.onmessage = (e) => {
-                    if (e.data && e.data.type === 'SYNC_MATCHES' && Array.isArray(e.data.payload)) {
-                        matches = e.data.payload;
+            if ('BroadcastChannel' in window) {
+                broadcastChannel = new BroadcastChannel('ally_pally_tipprunde_channel_v9');
+                broadcastChannel.onmessage = (event) => {
+                    if (event.data && event.data.type === 'SYNC_MATCHES' && Array.isArray(event.data.payload)) {
+                        matches = event.data.payload;
+                        lastSyncedJson = JSON.stringify(matches);
+                        saveLocalCache(matches);
                         renderApp();
                     }
                 };
             }
         } catch (err) {}
 
-        window.addEventListener('storage', (e) => {
-            if (e.key === STORAGE_KEY && e.newValue) {
-                try {
-                    const parsed = JSON.parse(e.newValue);
-                    if (Array.isArray(parsed)) {
-                        matches = parsed;
-                        renderApp();
-                    }
-                } catch (err) {}
+        window.addEventListener('storage', (event) => {
+            if (event.key === STORAGE_KEY) {
+                matches = loadMatchesFromStorage();
+                lastSyncedJson = JSON.stringify(matches);
+                renderApp();
             }
         });
 
         // ============================================================
-        // HILFSFUNKTIONEN (DATUM, NACHNAMEN, ICONS, MODAL)
+        // HILFSFUNKTIONEN
         // ============================================================
+        function escapeHtml(value) {
+            return String(value ?? '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
         function getTodayIsoString() {
             const now = new Date();
-            const y = now.getFullYear();
-            const m = String(now.getMonth() + 1).padStart(2, '0');
-            const d = String(now.getDate()).padStart(2, '0');
-            return `${y}-${m}-${d}`;
+            const offset = now.getTimezoneOffset();
+            const local = new Date(now.getTime() - offset * 60000);
+            return local.toISOString().split('T')[0];
         }
 
-        function formatDisplayDate(isoStr) {
-            if (!isoStr) return 'Ohne Datum';
-            const clean = String(isoStr).split('T')[0];
+        function formatGermanDate(isoDate) {
+            if (!isoDate) return 'Ohne Datum';
+            const clean = String(isoDate).split('T')[0];
             const parts = clean.split('-');
-            if (parts.length === 3 && parts[0].length === 4) {
-                return `${parts[2]}.${parts[1]}.${parts[0]}`;
-            }
-            return clean;
+            if (parts.length !== 3) return escapeHtml(isoDate);
+            return `${parts[2]}.${parts[1]}.${parts[0]}`;
         }
 
-        function formatGroupDateLabel(isoStr) {
-            if (!isoStr || isoStr === 'ohne-datum') return 'Ohne Datum';
-            const clean = String(isoStr).split('T')[0];
+        function formatGermanDayHeading(isoDate) {
+            if (!isoDate) return 'Ohne Datum';
+            const clean = String(isoDate).split('T')[0];
             const parts = clean.split('-');
-            if (parts.length === 3 && parts[0].length === 4) {
-                const d = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
-                const weekdays = ['So.', 'Mo.', 'Di.', 'Mi.', 'Do.', 'Fr.', 'Sa.'];
-                const wd = !isNaN(d.getTime()) ? `${weekdays[d.getDay()]}, ` : '';
-                return `${wd}${parts[2]}.${parts[1]}.${parts[0]}`;
+            if (parts.length !== 3) return escapeHtml(isoDate);
+            const dateObj = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
+            const weekdays = ['Sonntag', 'Montag', 'Dienstag', 'Mittwoch', 'Donnerstag', 'Freitag', 'Samstag'];
+            const weekday = !isNaN(dateObj.getTime()) ? weekdays[dateObj.getDay()] : '';
+            const formatted = `${parts[2]}.${parts[1]}.${parts[0]}`;
+            return weekday ? `${weekday}, ${formatted}` : formatted;
+        }
+
+        function extractLastName(fullName) {
+            const clean = String(fullName ?? '').trim();
+            if (!clean) return '';
+            const parts = clean.split(/\s+/);
+            if (parts.length === 1) return parts[0];
+            const prefixes = ['van', 'von', 'de', 'den', 'der', 'ter', 'ten', 'le', 'la', 'du', 'di', 'da'];
+            let idx = parts.length - 1;
+            while (idx > 1 && prefixes.includes(parts[idx - 1].toLowerCase())) {
+                idx--;
             }
-            return clean;
+            const surname = parts.slice(idx).join(' ');
+            return surname.charAt(0).toUpperCase() + surname.slice(1);
         }
 
-        const DUTCH_PREFIXES = ['van', 'de', 'den', 'der', 'ter', 'ten'];
-
-        function getSurname(fullName) {
-            if (!fullName) return '';
-            const tokens = String(fullName).trim().split(/\s+/);
-            if (tokens.length === 1) return tokens[0];
-            let startIdx = tokens.length - 1;
-            while (startIdx > 1 && DUTCH_PREFIXES.includes(tokens[startIdx - 1].toLowerCase())) {
-                startIdx--;
-            }
-            const surnameParts = tokens.slice(startIdx).map((part, idx) => {
-                if (idx === 0 && DUTCH_PREFIXES.includes(part.toLowerCase())) {
-                    return part.charAt(0).toUpperCase() + part.slice(1).toLowerCase();
-                }
-                return part;
-            });
-            return surnameParts.join(' ');
+        function isMatchExpanded(role, matchId) {
+            const map = expandedMatches[role] || {};
+            return Boolean(map[matchId]);
         }
 
-        function updateLucideIcons() {
-            try {
-                if (window.lucide && typeof window.lucide.createIcons === 'function') {
-                    window.lucide.createIcons();
-                }
-            } catch (err) {}
+        function toggleMatchExpand(role, matchId) {
+            if (!expandedMatches[role]) expandedMatches[role] = {};
+            expandedMatches[role][matchId] = !isMatchExpanded(role, matchId);
+            renderApp();
         }
 
-        function showToast() {
-            // Pop-up-Benachrichtigungen sind deaktiviert
+        function setFilterForRole(role, filterValue) {
+            activeFilters[role] = filterValue;
+            renderApp();
         }
-
-        let pendingConfirmAction = null;
 
         function openConfirmModal(message, onConfirm, isDanger = false) {
             const modal = document.getElementById('confirm-modal');
             const msgEl = document.getElementById('confirm-message');
             const okBtn = document.getElementById('confirm-ok-btn');
-            if (!modal || !msgEl || !okBtn) return;
+            const cancelBtn = document.getElementById('confirm-cancel-btn');
 
             msgEl.textContent = message;
-            pendingConfirmAction = onConfirm;
-
-            if (isDanger) {
-                okBtn.className = 'flex-1 px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs transition shadow-lg cursor-pointer';
-            } else if (activeRole === 'johann') {
-                okBtn.className = 'flex-1 px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs transition shadow-lg cursor-pointer';
-            } else if (activeRole === 'admin') {
-                okBtn.className = 'flex-1 px-4 py-2.5 rounded-xl bg-violet-600 hover:bg-violet-500 text-white font-bold text-xs transition shadow-lg cursor-pointer';
-            } else {
-                okBtn.className = 'flex-1 px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs transition shadow-lg cursor-pointer';
-            }
+            okBtn.className = isDanger
+                ? 'flex-1 px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs transition shadow-lg cursor-pointer'
+                : 'flex-1 px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs transition shadow-lg cursor-pointer';
 
             modal.classList.remove('hidden');
             modal.classList.add('flex');
+
+            const close = () => {
+                modal.classList.add('hidden');
+                modal.classList.remove('flex');
+                okBtn.onclick = null;
+                cancelBtn.onclick = null;
+            };
+
+            cancelBtn.onclick = close;
+            okBtn.onclick = () => {
+                close();
+                if (typeof onConfirm === 'function') onConfirm();
+            };
         }
 
-        function closeConfirmModal() {
-            const modal = document.getElementById('confirm-modal');
-            if (!modal) return;
-            modal.classList.add('hidden');
-            modal.classList.remove('flex');
-            pendingConfirmAction = null;
+        function copyTextFallback(text, buttonEl) {
+            const textarea = document.createElement('textarea');
+            textarea.value = text;
+            textarea.style.position = 'fixed';
+            textarea.style.opacity = '0';
+            document.body.appendChild(textarea);
+            textarea.select();
+            try {
+                document.execCommand('copy');
+                if (buttonEl) {
+                    const orig = buttonEl.innerHTML;
+                    buttonEl.innerHTML = 'Kopiert ✓';
+                    setTimeout(() => {
+                        buttonEl.innerHTML = orig;
+                    }, 1500);
+                }
+            } catch (err) {}
+            document.body.removeChild(textarea);
         }
 
-        document.getElementById('confirm-cancel-btn').addEventListener('click', closeConfirmModal);
-        document.getElementById('confirm-ok-btn').addEventListener('click', () => {
-            const fn = pendingConfirmAction;
-            closeConfirmModal();
-            if (typeof fn === 'function') fn();
-        });
+        function toggleShareModal(show) {
+            if (isRoleLocked && activeRole !== 'admin') return;
+            const modal = document.getElementById('share-modal');
+            if (!show) {
+                modal.classList.add('hidden');
+                modal.classList.remove('flex');
+                return;
+            }
+            const baseUrl = window.location.href.split('?')[0].split('#')[0];
+            const roles = [
+                { key: 'maurice', label: 'Maurice (Spieler-Ansicht)', badgeClass: 'text-blue-400' },
+                { key: 'johann', label: 'Johann (Spieler-Ansicht)', badgeClass: 'text-amber-400' },
+                { key: 'admin', label: 'Admin (Spiele & Auswertung)', badgeClass: 'text-violet-400' }
+            ];
+            document.getElementById('share-modal-links').innerHTML = roles.map(r => {
+                const fullUrl = `${baseUrl}?role=${r.key}`;
+                return `
+                    <div class="bg-slate-950 border border-slate-800 rounded-xl p-3 space-y-1.5">
+                        <div class="flex items-center justify-between">
+                            <span class="text-xs font-bold ${r.badgeClass}">${r.label}</span>
+                            <button type="button" onclick="copyTextFallback('${escapeHtml(fullUrl)}', this)" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold text-white cursor-pointer">
+                                Link kopieren
+                            </button>
+                        </div>
+                        <input type="text" readonly value="${escapeHtml(fullUrl)}" onclick="this.select()" class="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-[11px] font-mono text-slate-300 focus:outline-none">
+                    </div>
+                `;
+            }).join('');
+            modal.classList.remove('hidden');
+            modal.classList.add('flex');
+            if (window.lucide) lucide.createIcons();
+        }
 
         // ============================================================
-        // DATEN-PERSISTENZ & STARTDATEN
+        // FIREBASE REALTIME DATABASE & DATEN-PERSISTENZ
         // ============================================================
         function getDefaultMatches() {
             return [];
+        }
+
+        function normalizeMatchRecord(id, raw) {
+            if (!raw || typeof raw !== 'object') return null;
+            const picks = raw.picks && typeof raw.picks === 'object'
+                ? raw.picks
+                : (raw.predictions && typeof raw.predictions === 'object' ? raw.predictions : {});
+            const evalFlag = Boolean(raw.evaluated || raw.isFinished);
+            return {
+                id: String(raw.id || id),
+                player1: String(raw.player1 || ''),
+                player2: String(raw.player2 || ''),
+                matchDate: String(raw.matchDate || getTodayIsoString()).split('T')[0],
+                q2Text: String(raw.q2Text || 'Spielt mindestens ein Spieler einen 3-Dart-Average über 98,5?'),
+                picks: picks,
+                evaluated: evalFlag,
+                isFinished: evalFlag,
+                resultQ1: typeof raw.resultQ1 === 'number' ? raw.resultQ1 : null,
+                resultQ2: typeof raw.resultQ2 === 'number' ? raw.resultQ2 : null,
+                hidden: Boolean(raw.hidden),
+                createdAt: raw.createdAt || new Date().toISOString()
+            };
+        }
+
+        function parseFirebaseSnapshot(data) {
+            if (!data) return [];
+            const list = [];
+            if (Array.isArray(data)) {
+                data.forEach((item, idx) => {
+                    const norm = normalizeMatchRecord(item?.id || `match_${idx}`, item);
+                    if (norm && norm.player1 && norm.player2) list.push(norm);
+                });
+            } else if (typeof data === 'object') {
+                Object.entries(data).forEach(([key, item]) => {
+                    const norm = normalizeMatchRecord(key, item);
+                    if (norm && norm.player1 && norm.player2) list.push(norm);
+                });
+            }
+            return list;
+        }
+
+        function saveLocalCache(list) {
+            try {
+                localStorage.setItem(STORAGE_KEY, JSON.stringify(list));
+            } catch (err) {}
         }
 
         function loadMatchesFromStorage() {
             try {
                 const raw = localStorage.getItem(STORAGE_KEY);
                 if (!raw) {
-                    const initial = getDefaultMatches();
-                    localStorage.setItem(STORAGE_KEY, JSON.stringify(initial));
-                    return initial;
+                    return getDefaultMatches();
                 }
                 const parsed = JSON.parse(raw);
                 if (Array.isArray(parsed)) {
@@ -434,11 +524,71 @@
             return getDefaultMatches();
         }
 
+        async function fetchMatchesFromFirebase(forceRender = false) {
+            try {
+                const res = await fetch(`${FIREBASE_DB_URL}/${FIREBASE_NODE}.json`, {
+                    cache: 'no-store'
+                });
+                if (!res.ok) return;
+                const data = await res.json();
+                const remoteMatches = parseFirebaseSnapshot(data);
+                const serialized = JSON.stringify(remoteMatches);
+                if (forceRender || serialized !== lastSyncedJson) {
+                    lastSyncedJson = serialized;
+                    matches = remoteMatches;
+                    saveLocalCache(matches);
+                    renderApp();
+                }
+            } catch (err) {}
+        }
+
+        async function fbPut(path, payload) {
+            try {
+                await fetch(`${FIREBASE_DB_URL}/${path}.json`, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+            } catch (err) {}
+        }
+
+        async function fbPatch(path, payload) {
+            try {
+                await fetch(`${FIREBASE_DB_URL}/${path}.json`, {
+                    method: 'PATCH',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+            } catch (err) {}
+        }
+
+        async function fbDelete(path) {
+            try {
+                await fetch(`${FIREBASE_DB_URL}/${path}.json`, {
+                    method: 'DELETE'
+                });
+            } catch (err) {}
+        }
+
+        function startFirebaseLiveSync() {
+            fetchMatchesFromFirebase(true);
+            if (firebaseSyncTimer) clearInterval(firebaseSyncTimer);
+            firebaseSyncTimer = setInterval(() => {
+                if (!document.hidden) {
+                    fetchMatchesFromFirebase(false);
+                }
+            }, 2000);
+            document.addEventListener('visibilitychange', () => {
+                if (!document.hidden) {
+                    fetchMatchesFromFirebase(false);
+                }
+            });
+        }
+
         function persistMatches(nextMatches) {
             matches = nextMatches;
-            try {
-                localStorage.setItem(STORAGE_KEY, JSON.stringify(matches));
-            } catch (err) {}
+            lastSyncedJson = JSON.stringify(matches);
+            saveLocalCache(matches);
             try {
                 if (broadcastChannel) {
                     broadcastChannel.postMessage({ type: 'SYNC_MATCHES', payload: matches });
@@ -448,32 +598,36 @@
         }
 
         // ============================================================
-        // ROLLEN-WECHSEL, THEME & SHARE-MODAL
+        // ROLLEN-STEUERUNG & URL-PARAMETER
         // ============================================================
         function getInitialRole() {
+            const params = new URLSearchParams(window.location.search);
+            const urlRole = (params.get('role') || '').toLowerCase().trim();
+            if (['maurice', 'johann', 'admin'].includes(urlRole)) {
+                isRoleLocked = true;
+                try { sessionStorage.setItem(SESSION_ROLE_KEY, urlRole); } catch (err) {}
+                return urlRole;
+            }
+            isRoleLocked = false;
             try {
-                const params = new URLSearchParams(window.location.search);
-                const roleParam = (params.get('role') || '').toLowerCase();
-                if (['maurice', 'johann', 'admin'].includes(roleParam)) {
-                    isRoleLocked = true;
-                    sessionStorage.setItem(SESSION_ROLE_KEY, roleParam);
-                    return roleParam;
-                }
                 const saved = sessionStorage.getItem(SESSION_ROLE_KEY);
-                if (saved && ['maurice', 'johann', 'admin'].includes(saved)) {
-                    return saved;
-                }
+                if (['maurice', 'johann', 'admin'].includes(saved)) return saved;
             } catch (err) {}
             return 'maurice';
         }
 
-        function switchRole(nextRole) {
+        function switchRole(role) {
             if (isRoleLocked) return;
-            if (!['maurice', 'johann', 'admin'].includes(nextRole)) return;
-            activeRole = nextRole;
+            if (!['maurice', 'johann', 'admin'].includes(role)) return;
+            activeRole = role;
+            try { sessionStorage.setItem(SESSION_ROLE_KEY, role); } catch (err) {}
+
             try {
-                sessionStorage.setItem(SESSION_ROLE_KEY, nextRole);
+                const url = new URL(window.location.href);
+                url.searchParams.set('role', role);
+                window.history.replaceState({}, '', url.toString());
             } catch (err) {}
+
             updateHeaderTheme();
             renderApp();
         }
@@ -482,286 +636,143 @@
             document.body.classList.remove('role-maurice', 'role-johann', 'role-admin');
             document.body.classList.add(`role-${activeRole}`);
 
-            const headerAccent = document.getElementById('header-accent');
-            const switcherNav = document.getElementById('role-switcher-nav');
+            const accent = document.getElementById('header-accent');
+            if (activeRole === 'maurice') {
+                accent.className = 'text-blue-400';
+            } else if (activeRole === 'johann') {
+                accent.className = 'text-amber-400';
+            } else {
+                accent.className = 'text-violet-400';
+            }
+
+            const navEl = document.getElementById('role-switcher-nav');
             const lockedBadge = document.getElementById('locked-role-badge');
             const shareBtn = document.getElementById('btn-share-links');
 
-            if (activeRole === 'maurice') {
-                if (headerAccent) headerAccent.className = 'text-blue-400';
-            } else if (activeRole === 'johann') {
-                if (headerAccent) headerAccent.className = 'text-amber-400';
-            } else {
-                if (headerAccent) headerAccent.className = 'text-violet-400';
-            }
-
             if (isRoleLocked) {
-                if (switcherNav) switcherNav.classList.add('hidden');
-                if (shareBtn) shareBtn.classList.toggle('hidden', activeRole !== 'admin');
+                if (navEl) navEl.classList.add('hidden');
                 if (lockedBadge) {
                     lockedBadge.classList.remove('hidden');
                     if (activeRole === 'maurice') {
-                        lockedBadge.className = 'px-3.5 py-1.5 rounded-2xl text-xs font-bold inline-flex items-center gap-1.5 bg-blue-600 text-white shadow';
-                        lockedBadge.innerHTML = '<span>Spieler: Maurice</span>';
+                        lockedBadge.className = 'px-4 py-1.5 rounded-2xl text-xs font-bold inline-flex items-center gap-1.5 bg-blue-600 text-white shadow';
+                        lockedBadge.innerHTML = '<span>Spieler-Ansicht: Maurice</span>';
                     } else if (activeRole === 'johann') {
-                        lockedBadge.className = 'px-3.5 py-1.5 rounded-2xl text-xs font-bold inline-flex items-center gap-1.5 bg-amber-500 text-slate-950 shadow';
-                        lockedBadge.innerHTML = '<span>Spieler: Johann</span>';
+                        lockedBadge.className = 'px-4 py-1.5 rounded-2xl text-xs font-bold inline-flex items-center gap-1.5 bg-amber-500 text-slate-950 shadow';
+                        lockedBadge.innerHTML = '<span>Spieler-Ansicht: Johann</span>';
                     } else {
-                        lockedBadge.className = 'px-3.5 py-1.5 rounded-2xl text-xs font-bold inline-flex items-center gap-1.5 bg-violet-600 text-white shadow';
-                        lockedBadge.innerHTML = '<i data-lucide="crown" class="w-3.5 h-3.5"></i><span>Admin-Modus</span>';
+                        lockedBadge.className = 'px-4 py-1.5 rounded-2xl text-xs font-bold inline-flex items-center gap-1.5 bg-violet-600 text-white shadow';
+                        lockedBadge.innerHTML = '<i data-lucide="crown" class="w-3.5 h-3.5"></i><span>Admin-Bereich</span>';
+                    }
+                }
+                if (shareBtn) {
+                    if (activeRole === 'admin') {
+                        shareBtn.classList.remove('hidden');
+                    } else {
+                        shareBtn.classList.add('hidden');
                     }
                 }
             } else {
-                if (switcherNav) switcherNav.classList.remove('hidden');
+                if (navEl) navEl.classList.remove('hidden');
                 if (lockedBadge) lockedBadge.classList.add('hidden');
                 if (shareBtn) shareBtn.classList.remove('hidden');
+
+                const tabMaurice = document.getElementById('tab-maurice');
+                const tabJohann = document.getElementById('tab-johann');
+                const tabAdmin = document.getElementById('tab-admin');
+
+                const baseTab = 'px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer';
+                tabMaurice.className = activeRole === 'maurice'
+                    ? `${baseTab} bg-blue-600 text-white shadow`
+                    : `${baseTab} text-slate-400 hover:text-white`;
+
+                tabJohann.className = activeRole === 'johann'
+                    ? `${baseTab} bg-amber-500 text-slate-950 shadow`
+                    : `${baseTab} text-slate-400 hover:text-white`;
+
+                tabAdmin.className = activeRole === 'admin'
+                    ? `${baseTab} bg-violet-600 text-white shadow inline-flex items-center gap-1`
+                    : `${baseTab} text-slate-400 hover:text-white inline-flex items-center gap-1`;
             }
-
-            const tabM = document.getElementById('tab-maurice');
-            const tabJ = document.getElementById('tab-johann');
-            const tabA = document.getElementById('tab-admin');
-
-            tabM.className = activeRole === 'maurice'
-                ? 'px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer bg-blue-600 text-white shadow'
-                : 'px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer text-slate-400 hover:text-white';
-
-            tabJ.className = activeRole === 'johann'
-                ? 'px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer bg-amber-500 text-slate-950 shadow'
-                : 'px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer text-slate-400 hover:text-white';
-
-            tabA.className = activeRole === 'admin'
-                ? 'px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer inline-flex items-center gap-1 bg-violet-600 text-white shadow'
-                : 'px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer inline-flex items-center gap-1 text-slate-400 hover:text-white';
 
             document.getElementById('view-maurice').classList.toggle('hidden', activeRole !== 'maurice');
             document.getElementById('view-johann').classList.toggle('hidden', activeRole !== 'johann');
             document.getElementById('view-admin').classList.toggle('hidden', activeRole !== 'admin');
         }
 
-        function buildRoleUrl(role) {
-            try {
-                const url = new URL(window.location.href);
-                url.searchParams.set('role', role);
-                return url.toString();
-            } catch (err) {
-                return `?role=${role}`;
-            }
-        }
-
-        function toggleShareModal(open) {
-            const modal = document.getElementById('share-modal');
-            const container = document.getElementById('share-modal-links');
-            if (!modal || !container) return;
-
-            if (!open) {
-                modal.classList.add('hidden');
-                modal.classList.remove('flex');
-                return;
-            }
-
-            const items = [
-                { role: 'maurice', label: 'Maurice (Spieler)', badgeClass: 'bg-blue-600 text-white' },
-                { role: 'johann', label: 'Johann (Spieler)', badgeClass: 'bg-amber-500 text-slate-950' },
-                { role: 'admin', label: 'Admin (Spielleitung)', badgeClass: 'bg-violet-600 text-white' }
-            ];
-
-            container.innerHTML = items.map(item => {
-                const link = buildRoleUrl(item.role);
-                return `
-                    <div class="bg-slate-950 border border-slate-800 rounded-xl p-3 space-y-2">
-                        <div class="flex items-center justify-between gap-2">
-                            <span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold ${item.badgeClass}">${item.label}</span>
-                            <button type="button" onclick="copyTextToClipboard('${link.replace(/'/g, "\\'")}')"
-                                class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer">
-                                <i data-lucide="copy" class="w-3 h-3"></i> Link kopieren
-                            </button>
-                        </div>
-                        <div class="text-[11px] font-mono text-slate-400 truncate select-all">${link}</div>
-                    </div>
-                `;
-            }).join('');
-
-            modal.classList.remove('hidden');
-            modal.classList.add('flex');
-            updateLucideIcons();
-        }
-
-        function copyTextToClipboard(text) {
-            const temp = document.createElement('textarea');
-            temp.value = text;
-            document.body.appendChild(temp);
-            temp.select();
-            document.execCommand('copy');
-            document.body.removeChild(temp);
-        }
-
         // ============================================================
-        // ISOLIERTE, WISCHBARE LIVE-TABELLE PRO SPIELER-BEREICH
+        // PUNKTEBERECHNUNG (2 EINZEL-TIPPS PRO PARTIE = MAX. 2 PUNKTE)
         // ============================================================
-        function computeStandings() {
-            const stats = {
-                maurice: { id: 'maurice', points: 0, correct: 0, answered: 0, submittedTips: 0 },
-                johann: { id: 'johann', points: 0, correct: 0, answered: 0, submittedTips: 0 }
+        function computeLeaderboardStats() {
+            const players = {
+                maurice: {
+                    key: 'maurice',
+                    name: 'Maurice',
+                    points: 0,
+                    tipsCount: 0
+                },
+                johann: {
+                    key: 'johann',
+                    name: 'Johann',
+                    points: 0,
+                    tipsCount: 0
+                }
             };
 
-            for (const match of matches) {
-                ['maurice', 'johann'].forEach(user => {
-                    const pick = match.picks?.[user];
-                    if (pick) {
-                        if (typeof pick.q1 === 'number') stats[user].submittedTips += 1;
-                        if (typeof pick.q2 === 'number') stats[user].submittedTips += 1;
-                    }
-                });
-            }
+            matches.forEach(match => {
+                if (!match.evaluated) return;
 
-            const evaluatedMatches = matches.filter(m => Boolean(m.evaluated || m.isFinished));
-
-            for (const match of evaluatedMatches) {
-                ['maurice', 'johann'].forEach(user => {
-                    const pick = match.picks?.[user];
+                ['maurice', 'johann'].forEach(pKey => {
+                    const pick = match.picks && match.picks[pKey];
                     if (!pick) return;
 
-                    if (typeof pick.q1 === 'number' && typeof match.resultQ1 === 'number') {
-                        stats[user].answered += 1;
+                    if (typeof pick.q1 === 'number') {
+                        players[pKey].tipsCount += 1;
                         if (pick.q1 === match.resultQ1) {
-                            stats[user].points += 1;
-                            stats[user].correct += 1;
+                            players[pKey].points += 1;
                         }
                     }
-                    if (typeof pick.q2 === 'number' && typeof match.resultQ2 === 'number') {
-                        stats[user].answered += 1;
+                    if (typeof pick.q2 === 'number') {
+                        players[pKey].tipsCount += 1;
                         if (pick.q2 === match.resultQ2) {
-                            stats[user].points += 1;
-                            stats[user].correct += 1;
+                            players[pKey].points += 1;
                         }
                     }
                 });
-            }
-
-            const rows = [stats.maurice, stats.johann].map(s => ({
-                ...s,
-                quote: s.answered > 0 ? Math.round((s.correct / s.answered) * 100) : 0
-            }));
-
-            rows.sort((a, b) => {
-                if (b.points !== a.points) return b.points - a.points;
-                if (b.quote !== a.quote) return b.quote - a.quote;
-                return a.id === 'maurice' ? -1 : 1;
             });
 
-            return {
-                rows,
-                evaluatedCount: evaluatedMatches.length
-            };
-        }
+            const list = Object.values(players).map(p => {
+                const quote = p.tipsCount > 0 ? Math.round((p.points / p.tipsCount) * 100) : 0;
+                return { ...p, quote };
+            });
 
-        function renderStandingsForRole(role) {
-            const { rows } = computeStandings();
+            list.sort((a, b) => {
+                if (b.points !== a.points) return b.points - a.points;
+                if (b.quote !== a.quote) return b.quote - a.quote;
+                return a.name.localeCompare(b.name);
+            });
 
-            const getDisplayName = (userId) => {
-                if (role === 'maurice') return userId === 'maurice' ? 'Du' : 'Johann';
-                if (role === 'johann') return userId === 'johann' ? 'Du' : 'Maurice';
-                return userId === 'maurice' ? 'Maurice' : 'Johann';
-            };
-
-            const accentIcon = role === 'maurice' ? 'text-blue-400' : (role === 'johann' ? 'text-amber-400' : 'text-violet-400');
-
-            const rowsHtml = rows.map((row, idx) => {
-                const isTied = rows[0].points === rows[1].points;
-                const rank = isTied ? 1 : idx + 1;
-                const displayName = getDisplayName(row.id);
-
-                const badgeClass = row.id === 'maurice'
-                    ? 'bg-blue-600 text-white'
-                    : 'bg-amber-500 text-slate-950';
-
-                const rankClass = rank === 1 && row.points > 0
-                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
-                    : 'bg-slate-800 text-slate-300 border-slate-700';
-
-                return `
-                    <tr class="border-b border-slate-800/80 last:border-b-0 hover:bg-slate-800/30 transition">
-                        <td class="py-3.5 px-3 text-center whitespace-nowrap">
-                            <span class="w-6 h-6 rounded-lg border text-xs font-bold inline-flex items-center justify-center ${rankClass}">
-                                ${rank}
-                            </span>
-                        </td>
-                        <td class="py-3.5 px-3 text-center whitespace-nowrap">
-                            <span class="px-2.5 py-1 rounded-full text-xs font-bold inline-block ${badgeClass}">
-                                ${displayName}
-                            </span>
-                        </td>
-                        <td class="py-3.5 px-3 text-center whitespace-nowrap">
-                            <span class="font-display text-lg font-bold text-white">${row.points}</span>
-                        </td>
-                        <td class="py-3.5 px-3 text-center whitespace-nowrap">
-                            <span class="font-display text-lg font-bold text-slate-200">${row.submittedTips}</span>
-                        </td>
-                        <td class="py-3.5 px-3 text-center whitespace-nowrap">
-                            <span class="px-2 py-0.5 rounded-md bg-slate-800 text-slate-200 border border-slate-700 text-xs font-bold inline-block">
-                                ${row.quote} %
-                            </span>
-                        </td>
-                    </tr>
-                `;
-            }).join('');
-
-            return `
-                <div class="bg-slate-900/90 border border-slate-800 rounded-2xl overflow-hidden shadow-xl">
-                    <div class="px-4 py-3.5 border-b border-slate-800 flex items-center">
-                        <h2 class="font-display text-lg sm:text-xl font-bold uppercase tracking-wide text-white flex items-center gap-2">
-                            <i data-lucide="trophy" class="w-5 h-5 ${accentIcon}"></i> Live-Tabelle
-                        </h2>
-                    </div>
-
-                    <!-- Isolierter, seitlich wischbarer Tabellen-Container mit zentrierten Spalten -->
-                    <div id="table-scroller-${role}" class="w-full overflow-x-auto">
-                        <table class="w-full min-w-[400px] text-center border-collapse">
-                            <thead>
-                                <tr class="bg-slate-950/70 border-b border-slate-800 text-[11px] font-bold uppercase tracking-wider text-slate-400">
-                                    <th class="py-2.5 px-3 text-center whitespace-nowrap">Rang</th>
-                                    <th class="py-2.5 px-3 text-center whitespace-nowrap">Spieler</th>
-                                    <th class="py-2.5 px-3 text-center whitespace-nowrap">Punkte</th>
-                                    <th class="py-2.5 px-3 text-center whitespace-nowrap">Tipps</th>
-                                    <th class="py-2.5 px-3 text-center whitespace-nowrap">Quote</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                ${rowsHtml}
-                            </tbody>
-                        </table>
-                    </div>
-                </div>
-            `;
+            return list;
         }
 
         // ============================================================
-        // MATCH-KARTEN, EINKLAPP-LOGIK & TIPP-INTERAKTION
+        // TIPP-ABGABE & AUSWERTUNGS-AKTIONEN
         // ============================================================
-        function toggleMatchCollapse(role, matchId) {
-            if (!expandedMatches[role]) expandedMatches[role] = {};
-            expandedMatches[role][matchId] = !expandedMatches[role][matchId];
-            renderMatches();
-        }
-
-        function changeMatchFilter(role, filter) {
-            if (!activeFilters[role]) activeFilters[role] = 'all';
-            activeFilters[role] = filter;
-            renderMatches();
-        }
-
-        function toggleUserOption(matchId, questionIndex, optionIndex) {
+        function selectDraftOption(matchId, questionIndex, optionIndex) {
             if (activeRole !== 'maurice' && activeRole !== 'johann') return;
+            const match = matches.find(m => m.id === matchId);
+            if (!match || match.evaluated) return;
+            if (match.picks && match.picks[activeRole]) return;
+
             if (!drafts[activeRole]) drafts[activeRole] = {};
             if (!drafts[activeRole][matchId]) drafts[activeRole][matchId] = {};
 
-            const key = `q${questionIndex}`;
-            if (drafts[activeRole][matchId][key] === optionIndex) {
-                delete drafts[activeRole][matchId][key];
+            const field = questionIndex === 1 ? 'q1' : 'q2';
+            if (drafts[activeRole][matchId][field] === optionIndex) {
+                delete drafts[activeRole][matchId][field];
             } else {
-                drafts[activeRole][matchId][key] = optionIndex;
+                drafts[activeRole][matchId][field] = optionIndex;
             }
-            renderMatches();
+            renderApp();
         }
 
         function confirmUserLockIn(matchId) {
@@ -777,53 +788,60 @@
             openConfirmModal(
                 'Tipps jetzt verbindlich einloggen? Danach kannst du deine Auswahl nicht mehr ändern.',
                 () => {
+                    const lockedPayload = {
+                        q1: userDraft.q1,
+                        q2: userDraft.q2,
+                        lockedAt: new Date().toISOString()
+                    };
                     const updated = matches.map(m => {
                         if (m.id !== matchId) return m;
                         return {
                             ...m,
                             picks: {
                                 ...(m.picks || {}),
-                                [activeRole]: {
-                                    q1: userDraft.q1,
-                                    q2: userDraft.q2,
-                                    lockedAt: new Date().toISOString()
-                                }
+                                [activeRole]: lockedPayload
                             }
                         };
                     });
                     if (drafts[activeRole]) delete drafts[activeRole][matchId];
                     persistMatches(updated);
+                    fbPut(`${FIREBASE_NODE}/${matchId}/picks/${activeRole}`, lockedPayload);
                 }
             );
         }
 
         function toggleAdminResultOption(matchId, questionIndex, optionIndex) {
+            if (activeRole !== 'admin') return;
             const match = matches.find(m => m.id === matchId);
-            if (!match) return;
-            const bothLocked = Boolean(match.picks?.maurice && match.picks?.johann);
-            if (!bothLocked || match.evaluated || match.isFinished) return;
+            if (!match || match.evaluated) return;
+
+            const hasMaurice = Boolean(match.picks && match.picks.maurice);
+            const hasJohann = Boolean(match.picks && match.picks.johann);
+            if (!hasMaurice || !hasJohann) return;
 
             if (!adminDrafts[matchId]) adminDrafts[matchId] = {};
-            const key = `q${questionIndex}`;
-            if (adminDrafts[matchId][key] === optionIndex) {
-                delete adminDrafts[matchId][key];
+            const field = questionIndex === 1 ? 'resultQ1' : 'resultQ2';
+
+            if (adminDrafts[matchId][field] === optionIndex) {
+                delete adminDrafts[matchId][field];
             } else {
-                adminDrafts[matchId][key] = optionIndex;
+                adminDrafts[matchId][field] = optionIndex;
             }
-            renderMatches();
+            renderApp();
         }
 
-        function evaluateAndSaveMatch(matchId) {
+        function evaluateMatch(matchId) {
             if (activeRole !== 'admin') return;
             const match = matches.find(m => m.id === matchId);
             if (!match) return;
 
-            const bothLocked = Boolean(match.picks?.maurice && match.picks?.johann);
-            if (!bothLocked) return;
+            const hasMaurice = Boolean(match.picks && match.picks.maurice);
+            const hasJohann = Boolean(match.picks && match.picks.johann);
+            if (!hasMaurice || !hasJohann) return;
 
             const draft = adminDrafts[matchId] || {};
-            const res1 = typeof draft.q1 === 'number' ? draft.q1 : match.resultQ1;
-            const res2 = typeof draft.q2 === 'number' ? draft.q2 : match.resultQ2;
+            const res1 = typeof draft.resultQ1 === 'number' ? draft.resultQ1 : match.resultQ1;
+            const res2 = typeof draft.resultQ2 === 'number' ? draft.resultQ2 : match.resultQ2;
 
             if (typeof res1 !== 'number' || typeof res2 !== 'number') {
                 return;
@@ -845,6 +863,12 @@
                 expandedMatches.admin[matchId] = false;
             }
             persistMatches(updated);
+            fbPatch(`${FIREBASE_NODE}/${matchId}`, {
+                evaluated: true,
+                isFinished: true,
+                resultQ1: res1,
+                resultQ2: res2
+            });
         }
 
         function resetMatchPicksAndResult(matchId) {
@@ -867,6 +891,13 @@
                     delete drafts.johann[matchId];
                     delete adminDrafts[matchId];
                     persistMatches(updated);
+                    fbPatch(`${FIREBASE_NODE}/${matchId}`, {
+                        picks: {},
+                        evaluated: false,
+                        isFinished: false,
+                        resultQ1: null,
+                        resultQ2: null
+                    });
                 },
                 true
             );
@@ -874,8 +905,12 @@
 
         function toggleMatchVisibility(matchId) {
             if (activeRole !== 'admin') return;
-            const updated = matches.map(m => m.id === matchId ? { ...m, hidden: !m.hidden } : m);
+            const target = matches.find(m => m.id === matchId);
+            if (!target) return;
+            const nextHidden = !target.hidden;
+            const updated = matches.map(m => m.id === matchId ? { ...m, hidden: nextHidden } : m);
             persistMatches(updated);
+            fbPatch(`${FIREBASE_NODE}/${matchId}`, { hidden: nextHidden });
         }
 
         function deleteMatch(matchId) {
@@ -888,523 +923,87 @@
                     delete drafts.johann[matchId];
                     delete adminDrafts[matchId];
                     persistMatches(updated);
+                    fbDelete(`${FIREBASE_NODE}/${matchId}`);
                 },
                 true
             );
         }
 
-        // Freistehendes Status-Symbol im zugeklappten Zustand
-        function renderCollapsedStatusIcon(role, isEvaluated, myPick, bothLocked) {
-            if (isEvaluated) {
-                return `<span title="Ausgewertet" class="inline-flex items-center justify-center flex-shrink-0 text-emerald-400"><i data-lucide="check-check" class="w-4 h-4"></i></span>`;
-            }
-            if (role === 'admin') {
-                if (bothLocked) {
-                    return `<span title="Beide getippt" class="inline-flex items-center justify-center flex-shrink-0 text-violet-400"><i data-lucide="check" class="w-4 h-4"></i></span>`;
-                }
-                return `<span title="Offen" class="inline-flex items-center justify-center flex-shrink-0"><span class="w-2 h-2 rounded-full bg-slate-500"></span></span>`;
-            }
-            if (myPick) {
-                const iconColor = role === 'maurice' ? 'text-blue-400' : 'text-amber-400';
-                return `<span title="Getippt" class="inline-flex items-center justify-center flex-shrink-0 ${iconColor}"><i data-lucide="check" class="w-4 h-4"></i></span>`;
-            }
-            return `<span title="Offen" class="inline-flex items-center justify-center flex-shrink-0"><span class="w-2 h-2 rounded-full bg-slate-500"></span></span>`;
-        }
-
-        // Kompakter Spieler-Chip direkt rechts neben dem Datum (im aufgeklappten Zustand)
-        function renderPlayerStatusChip(label, userId, isLocked) {
-            const pillClass = userId === 'maurice'
-                ? 'bg-blue-600 text-white'
-                : 'bg-amber-500 text-slate-950';
-
-            const statusSymbol = isLocked
-                ? `<i data-lucide="check" class="w-3.5 h-3.5 ${userId === 'maurice' ? 'text-blue-400' : 'text-amber-400'} flex-shrink-0"></i>`
-                : `<span class="w-2 h-2 rounded-full bg-slate-500 flex-shrink-0"></span>`;
-
-            return `
-                <div class="h-8 px-2 rounded-lg bg-slate-900 border border-slate-700/90 inline-flex items-center justify-center gap-1.5 shrink-0 whitespace-nowrap">
-                    <span class="px-2 py-0.5 rounded-full text-[11px] font-bold leading-none ${pillClass}">${label}</span>
-                    ${statusSymbol}
-                </div>
-            `;
-        }
-
-        function renderMatchesForRole(role) {
-            const visibleList = role === 'admin' ? matches : matches.filter(m => !m.hidden);
-            const currentFilter = activeFilters[role] || 'all';
-
-            const openCount = visibleList.filter(m => !(m.evaluated || m.isFinished)).length;
-            const finishedCount = visibleList.filter(m => Boolean(m.evaluated || m.isFinished)).length;
-
-            const filteredList = visibleList.filter(m => {
-                const evalDone = Boolean(m.evaluated || m.isFinished);
-                if (currentFilter === 'open') return !evalDone;
-                if (currentFilter === 'finished') return evalDone;
-                return true;
-            });
-
-            const iconColor = role === 'maurice' ? 'text-blue-400' : (role === 'johann' ? 'text-amber-400' : 'text-violet-400');
-            const activePill = role === 'maurice'
-                ? 'bg-blue-600 text-white'
-                : (role === 'johann' ? 'bg-amber-500 text-slate-950' : 'bg-violet-600 text-white');
-
-            const vsBadgeClass = role === 'maurice'
-                ? 'px-2.5 py-0.5 rounded-full bg-blue-600/20 border border-blue-500/40 text-[11px] font-bold uppercase text-blue-300'
-                : (role === 'johann'
-                    ? 'px-2.5 py-0.5 rounded-full bg-amber-500/20 border border-amber-500/40 text-[11px] font-bold uppercase text-amber-300'
-                    : 'px-2.5 py-0.5 rounded-full bg-violet-600/20 border border-violet-500/40 text-[11px] font-bold uppercase text-violet-300');
-
-            const filterBar = `
-                <div class="flex flex-col items-center justify-center gap-2 text-center">
-                    <h2 class="font-display text-lg sm:text-xl font-bold uppercase tracking-wide text-white flex items-center justify-center gap-2">
-                        <i data-lucide="swords" class="w-5 h-5 ${iconColor}"></i>
-                        <span>Partien</span>
-                    </h2>
-
-                    <div class="inline-flex items-center justify-center bg-slate-900 border border-slate-800 rounded-xl p-1 text-[11px] font-bold">
-                        <button type="button" onclick="changeMatchFilter('${role}', 'all')" class="px-3 py-1 rounded-lg transition cursor-pointer ${currentFilter === 'all' ? activePill : 'text-slate-400 hover:text-white'}">
-                            Alle (${visibleList.length})
-                        </button>
-                        <button type="button" onclick="changeMatchFilter('${role}', 'open')" class="px-3 py-1 rounded-lg transition cursor-pointer ${currentFilter === 'open' ? activePill : 'text-slate-400 hover:text-white'}">
-                            Offen (${openCount})
-                        </button>
-                        <button type="button" onclick="changeMatchFilter('${role}', 'finished')" class="px-3 py-1 rounded-lg transition cursor-pointer ${currentFilter === 'finished' ? activePill : 'text-slate-400 hover:text-white'}">
-                            Ausgewertet (${finishedCount})
-                        </button>
-                    </div>
-                </div>
-            `;
-
-            if (filteredList.length === 0) {
-                return `
-                    ${filterBar}
-                    <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-8 text-center">
-                        <i data-lucide="calendar-x" class="w-8 h-8 text-slate-600 mx-auto mb-2"></i>
-                        <p class="text-slate-300 font-semibold text-sm">Aktuell keine Partien in dieser Ansicht.</p>
-                    </div>
-                `;
-            }
-
-            // Partien chronologisch nach Datum sortieren (bei gleichem Datum nach Erstellreihenfolge)
-            const sortedList = [...filteredList].sort((a, b) => {
-                const dateA = String(a.matchDate || '9999-12-31').split('T')[0];
-                const dateB = String(b.matchDate || '9999-12-31').split('T')[0];
-                if (dateA !== dateB) return dateA.localeCompare(dateB);
-                return String(a.createdAt || '').localeCompare(String(b.createdAt || ''));
-            });
-
-            const renderSingleMatchCard = (match) => {
-                const isEvaluated = Boolean(match.evaluated || match.isFinished);
-                const isHidden = Boolean(match.hidden);
-                const mPick = match.picks?.maurice || null;
-                const jPick = match.picks?.johann || null;
-                const bothLocked = Boolean(mPick && jPick);
-                const isRevealed = isEvaluated || bothLocked;
-
-                const surnameP1 = getSurname(match.player1);
-                const surnameP2 = getSurname(match.player2);
-
-                const isCollapsed = !expandedMatches[role]?.[match.id];
-
-                // ------------------------------------------------------------
-                // ADMIN-KARTE
-                // ------------------------------------------------------------
-                if (role === 'admin') {
-                    const draft = adminDrafts[match.id] || {};
-                    const sel1 = typeof draft.q1 === 'number' ? draft.q1 : match.resultQ1;
-                    const sel2 = typeof draft.q2 === 'number' ? draft.q2 : match.resultQ2;
-                    const hasAnyPick = Boolean(mPick || jPick);
-
-                    return `
-                        <article class="bg-slate-900/90 border ${isHidden ? 'border-amber-500/40 opacity-85' : 'border-slate-800'} rounded-2xl overflow-hidden shadow-xl">
-                            <!-- Klickbare Header-Box ohne Pfeil-Icon -->
-                            <div onclick="toggleMatchCollapse('admin', '${match.id}')"
-                                class="bg-slate-950/75 px-3.5 sm:px-4 py-3 ${isCollapsed ? '' : 'border-b border-slate-800'} flex items-center gap-2 cursor-pointer hover:bg-slate-950 transition select-none">
-                                <div class="flex-1 grid grid-cols-[1fr_auto_1fr] items-center min-w-0">
-                                    <div class="min-w-0 text-right pr-2.5">
-                                        <span class="font-display text-lg sm:text-xl font-bold text-white tracking-wide truncate inline-block max-w-full align-middle">${surnameP1}</span>
-                                    </div>
-                                    <span class="${vsBadgeClass}">vs.</span>
-                                    <div class="min-w-0 text-left pl-2.5">
-                                        <span class="font-display text-lg sm:text-xl font-bold text-white tracking-wide truncate inline-block max-w-full align-middle">${surnameP2}</span>
-                                    </div>
-                                </div>
-                                ${isCollapsed ? renderCollapsedStatusIcon('admin', isEvaluated, null, bothLocked) : ''}
-                            </div>
-
-                            ${isCollapsed ? '' : `
-                                <!-- Meta-Zeile im Admin-Bereich ohne Datum (nur Maurice & Johann) -->
-                                <div class="bg-slate-950/40 px-3 sm:px-4 py-2.5 border-b border-slate-800/80 flex items-center justify-start gap-2">
-                                    ${renderPlayerStatusChip('Maurice', 'maurice', Boolean(mPick))}
-                                    ${renderPlayerStatusChip('Johann', 'johann', Boolean(jPick))}
-                                </div>
-
-                                <div class="p-3.5 sm:p-4 space-y-2.5">
-                                    <!-- Auswertungs-Box -->
-                                    <div class="bg-slate-950 border border-slate-800 rounded-xl p-3.5 space-y-3">
-                                        <div class="flex items-center justify-between gap-2">
-                                            <span class="text-xs font-bold uppercase tracking-wider text-violet-300 flex items-center gap-1.5">
-                                                <i data-lucide="award" class="w-3.5 h-3.5"></i> Ergebnis &amp; Auswertung
-                                            </span>
-                                            ${isHidden ? '<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40">Ausgeblendet</span>' : ''}
-                                        </div>
-
-                                        <div class="space-y-1.5">
-                                            <p class="text-xs text-slate-300 font-semibold">1. Wer gewinnt die Partie?</p>
-                                            <div class="grid grid-cols-2 gap-2">
-                                                ${[match.player1, match.player2].map((name, idx) => {
-                                                    const active = sel1 === idx;
-                                                    const canEditResult = !isEvaluated && bothLocked;
-                                                    return `
-                                                        <button type="button" ${canEditResult ? `onclick="toggleAdminResultOption('${match.id}', 1, ${idx})"` : 'disabled'}
-                                                            class="p-2.5 rounded-xl border-2 text-xs sm:text-sm font-bold transition ${canEditResult ? 'cursor-pointer' : 'cursor-not-allowed opacity-60'} inline-flex items-center justify-center gap-1.5 ${active
-                                                                ? 'bg-emerald-500/15 border-emerald-500 text-emerald-200'
-                                                                : 'bg-slate-900 border-slate-800 text-slate-300 ' + (canEditResult ? 'hover:border-slate-600' : '')}">
-                                                            ${active ? '<i data-lucide="check" class="w-3.5 h-3.5 text-emerald-400 flex-shrink-0"></i>' : ''}<span class="truncate">${name}</span>
-                                                        </button>
-                                                    `;
-                                                }).join('')}
-                                            </div>
-                                        </div>
-
-                                        <div class="space-y-1.5">
-                                            <p class="text-xs text-slate-300 font-semibold">2. ${match.q2Text}</p>
-                                            <div class="grid grid-cols-2 gap-2">
-                                                ${YES_NO_OPTIONS.map((opt, idx) => {
-                                                    const active = sel2 === idx;
-                                                    const canEditResult = !isEvaluated && bothLocked;
-                                                    return `
-                                                        <button type="button" ${canEditResult ? `onclick="toggleAdminResultOption('${match.id}', 2, ${idx})"` : 'disabled'}
-                                                            class="p-2.5 rounded-xl border-2 text-xs sm:text-sm font-bold transition ${canEditResult ? 'cursor-pointer' : 'cursor-not-allowed opacity-60'} inline-flex items-center justify-center gap-1.5 ${active
-                                                                ? 'bg-emerald-500/15 border-emerald-500 text-emerald-200'
-                                                                : 'bg-slate-900 border-slate-800 text-slate-300 ' + (canEditResult ? 'hover:border-slate-600' : '')}">
-                                                            ${active ? '<i data-lucide="check" class="w-3.5 h-3.5 text-emerald-400 flex-shrink-0"></i>' : ''}<span>${opt}</span>
-                                                        </button>
-                                                    `;
-                                                }).join('')}
-                                            </div>
-                                        </div>
-
-                                        ${isEvaluated ? `
-                                            <div class="rounded-xl bg-emerald-950/60 border border-emerald-500/50 px-3 py-2 text-emerald-300 text-xs font-semibold flex items-center gap-2">
-                                                <i data-lucide="check-circle-2" class="w-4 h-4 text-emerald-400 flex-shrink-0"></i>
-                                                <span>Tippspiel ausgewertet &amp; Live-Tabelle aktualisiert</span>
-                                            </div>
-                                        ` : `
-                                            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pt-0.5">
-                                                ${!bothLocked ? `
-                                                    <div class="rounded-xl bg-slate-900 border border-slate-800 px-3 py-2 text-slate-400 text-xs font-medium flex items-center gap-2">
-                                                        <i data-lucide="clock" class="w-3.5 h-3.5 text-amber-400 flex-shrink-0"></i>
-                                                        <span>Auswertung erst möglich, wenn beide ihre Tipps abgegeben haben.</span>
-                                                    </div>
-                                                ` : '<div></div>'}
-                                                <button type="button" ${bothLocked ? `onclick="evaluateAndSaveMatch('${match.id}')"` : 'disabled'}
-                                                    class="w-full sm:w-auto px-5 py-2.5 rounded-xl font-bold text-xs sm:text-sm transition inline-flex items-center justify-center gap-1.5 shrink-0 ${bothLocked
-                                                        ? 'bg-violet-600 hover:bg-violet-500 text-white shadow-lg cursor-pointer'
-                                                        : 'bg-slate-800 text-slate-500 border border-slate-700 cursor-not-allowed opacity-70'}">
-                                                    <i data-lucide="check-check" class="w-4 h-4"></i> Auswerten &amp; Speichern
-                                                </button>
-                                            </div>
-                                        `}
-                                    </div>
-
-                                    <!-- 3 Verwaltungs-Buttons am unteren Kartenrand -->
-                                    <div class="pt-2.5 border-t border-slate-800 grid grid-cols-1 sm:grid-cols-3 gap-2">
-                                        <button type="button" ${(hasAnyPick || isEvaluated) ? '' : 'disabled'} onclick="resetMatchPicksAndResult('${match.id}')"
-                                            class="px-2.5 py-2 rounded-xl text-[11px] font-bold border transition inline-flex items-center justify-center gap-1.5 ${(hasAnyPick || isEvaluated)
-                                                ? 'bg-slate-800 hover:bg-amber-500/20 text-amber-300 border-slate-700 cursor-pointer'
-                                                : 'bg-slate-950/60 text-slate-600 border-slate-800 cursor-not-allowed'}">
-                                            <i data-lucide="rotate-ccw" class="w-3.5 h-3.5 flex-shrink-0"></i>
-                                            <span class="truncate">Eingaben und Auswertung zurücksetzen</span>
-                                        </button>
-
-                                        <button type="button" onclick="toggleMatchVisibility('${match.id}')"
-                                            class="px-2.5 py-2 rounded-xl text-[11px] font-bold border transition inline-flex items-center justify-center gap-1.5 cursor-pointer ${isHidden
-                                                ? 'bg-amber-500/20 text-amber-200 border-amber-500/50'
-                                                : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700'}">
-                                            <i data-lucide="${isHidden ? 'eye' : 'eye-off'}" class="w-3.5 h-3.5 flex-shrink-0"></i>
-                                            <span class="truncate">${isHidden ? 'Einblenden' : 'Ausblenden'}</span>
-                                        </button>
-
-                                        <button type="button" onclick="deleteMatch('${match.id}')"
-                                            class="px-2.5 py-2 rounded-xl text-[11px] font-bold bg-rose-950/70 hover:bg-rose-600 text-rose-300 hover:text-white border border-rose-800/70 transition inline-flex items-center justify-center gap-1.5 cursor-pointer">
-                                            <i data-lucide="trash-2" class="w-3.5 h-3.5 flex-shrink-0"></i>
-                                            <span class="truncate">Löschen</span>
-                                        </button>
-                                    </div>
-                                </div>
-                            `}
-                        </article>
-                    `;
-                }
-
-                // ------------------------------------------------------------
-                // SPIELER-KARTE (MAURICE / JOHANN)
-                // ------------------------------------------------------------
-                const me = role;
-                const opp = me === 'maurice' ? 'johann' : 'maurice';
-                const oppName = opp === 'maurice' ? 'Maurice' : 'Johann';
-
-                const myPick = match.picks?.[me] || null;
-                const oppPick = match.picks?.[opp] || null;
-                const canVote = !isEvaluated && !myPick;
-
-                const myDraft = drafts[me]?.[match.id] || {};
-                const isReadyToLock = typeof myDraft.q1 === 'number' && typeof myDraft.q2 === 'number';
-
-                const renderRevealedVoterBadge = (qKey, optIdx) => {
-                    if (!isRevealed) return '';
-                    const mPicked = Boolean(mPick && mPick[qKey] === optIdx);
-                    const jPicked = Boolean(jPick && jPick[qKey] === optIdx);
-
-                    if (mPicked && jPicked) {
-                        return `
-                            <span class="relative inline-flex items-center justify-center px-2.5 py-0.5 rounded-full overflow-hidden border border-slate-700/80 whitespace-nowrap select-none">
-                                <span aria-hidden="true" class="absolute inset-y-0 left-0 w-1/2 bg-blue-600"></span>
-                                <span aria-hidden="true" class="absolute inset-y-0 right-0 w-1/2 bg-amber-500"></span>
-                                <span class="relative z-10 text-[10px] font-extrabold tracking-wide text-white drop-shadow-[0_1px_1px_rgba(0,0,0,0.65)]">Beide</span>
-                            </span>
-                        `;
-                    }
-                    if (mPicked) {
-                        const label = me === 'maurice' ? 'Du' : 'Maurice';
-                        return `<span class="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-blue-600 text-white whitespace-nowrap">${label}</span>`;
-                    }
-                    if (jPicked) {
-                        const label = me === 'johann' ? 'Du' : 'Johann';
-                        return `<span class="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-500 text-slate-950 whitespace-nowrap">${label}</span>`;
-                    }
-                    return '';
-                };
-
-                const getOptionBoxClasses = (isDraftSelected, isCorrectOption) => {
-                    if (isEvaluated) {
-                        if (isCorrectOption) {
-                            return 'border-2 border-emerald-500 bg-emerald-500/10 text-white';
-                        }
-                        return 'border-2 border-rose-500 bg-rose-500/10 text-slate-300';
-                    }
-                    if (myPick) {
-                        return 'border-2 border-slate-800/80 bg-slate-950/60 text-slate-500 opacity-60 cursor-not-allowed';
-                    }
-                    if (isDraftSelected) {
-                        return me === 'maurice'
-                            ? 'border-2 border-blue-500 bg-blue-600/15 text-white cursor-pointer'
-                            : 'border-2 border-amber-500 bg-amber-500/15 text-white cursor-pointer';
-                    }
-                    return canVote
-                        ? 'border-2 border-slate-800 bg-slate-950 text-slate-300 hover:border-slate-600 hover:bg-slate-900 cursor-pointer'
-                        : 'border-2 border-slate-800 bg-slate-950 text-slate-400';
-                };
-
-                const lockBtnClass = isReadyToLock
-                    ? (me === 'maurice'
-                        ? 'bg-blue-600 hover:bg-blue-500 text-white shadow-lg cursor-pointer'
-                        : 'bg-amber-500 hover:bg-amber-400 text-slate-950 shadow-lg cursor-pointer')
-                    : 'bg-slate-800 text-slate-500 border border-slate-700 cursor-not-allowed opacity-75';
-
-                return `
-                    <article class="bg-slate-900/90 border border-slate-800 rounded-2xl overflow-hidden shadow-xl">
-                        <!-- Klickbare Header-Box ohne Pfeil-Icon -->
-                        <div onclick="toggleMatchCollapse('${role}', '${match.id}')"
-                            class="bg-slate-950/75 px-3.5 sm:px-4 py-3 ${isCollapsed ? '' : 'border-b border-slate-800'} flex items-center gap-2 cursor-pointer hover:bg-slate-950 transition select-none">
-                            <div class="flex-1 grid grid-cols-[1fr_auto_1fr] items-center min-w-0">
-                                <div class="min-w-0 text-right pr-2.5">
-                                    <span class="font-display text-lg sm:text-xl font-bold text-white tracking-wide truncate inline-flex items-center justify-end gap-1.5 max-w-full align-middle">
-                                        ${isEvaluated && match.resultQ1 === 0 ? '<i data-lucide="trophy" class="w-4 h-4 text-emerald-400 flex-shrink-0"></i>' : ''}
-                                        <span class="truncate">${surnameP1}</span>
-                                    </span>
-                                </div>
-                                <span class="${vsBadgeClass}">vs.</span>
-                                <div class="min-w-0 text-left pl-2.5">
-                                    <span class="font-display text-lg sm:text-xl font-bold text-white tracking-wide truncate inline-flex items-center justify-start gap-1.5 max-w-full align-middle">
-                                        <span class="truncate">${surnameP2}</span>
-                                        ${isEvaluated && match.resultQ1 === 1 ? '<i data-lucide="trophy" class="w-4 h-4 text-emerald-400 flex-shrink-0"></i>' : ''}
-                                    </span>
-                                </div>
-                            </div>
-                            ${isCollapsed ? renderCollapsedStatusIcon(role, isEvaluated, myPick, bothLocked) : ''}
-                        </div>
-
-                        ${isCollapsed ? '' : `
-                            <!-- Einzeilige Meta-Zeile ohne Lücke: Datum, "Du" & Mitspieler direkt bündig nebeneinander -->
-                            <div class="bg-slate-950/40 px-3 sm:px-4 py-2.5 border-b border-slate-800/80 flex items-center justify-start gap-2">
-                                <div class="h-8 px-2.5 rounded-lg bg-slate-900 border border-slate-700/90 text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap">
-                                    <i data-lucide="calendar" class="w-3.5 h-3.5 ${me === 'maurice' ? 'text-blue-400' : 'text-amber-400'} flex-shrink-0"></i>
-                                    <span>${formatDisplayDate(match.matchDate)}</span>
-                                </div>
-                                ${renderPlayerStatusChip('Du', me, Boolean(myPick))}
-                                ${renderPlayerStatusChip(oppName, opp, Boolean(oppPick))}
-                            </div>
-
-                            <div class="p-3.5 sm:p-4 space-y-2.5">
-                                <!-- Frage 1: Wer gewinnt die Partie? -->
-                                <div class="bg-slate-950/60 border border-slate-800 rounded-xl p-3 space-y-2">
-                                    <h3 class="text-xs font-bold text-slate-200">
-                                        <span class="${me === 'maurice' ? 'text-blue-400' : 'text-amber-400'} mr-1">1.</span>Wer gewinnt die Partie?
-                                    </h3>
-                                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                                        ${[match.player1, match.player2].map((fullPlayerName, idx) => {
-                                            const isSelected = !myPick && myDraft.q1 === idx;
-                                            const isWinner = isEvaluated && match.resultQ1 === idx;
-                                            return `
-                                                <button type="button" ${canVote ? `onclick="toggleUserOption('${match.id}', 1, ${idx})"` : 'disabled'}
-                                                    class="w-full px-3 py-2.5 rounded-xl text-left transition flex items-center justify-between gap-2 ${getOptionBoxClasses(isSelected, isWinner)}">
-                                                    <span class="font-bold text-xs sm:text-sm truncate">${fullPlayerName}</span>
-                                                    <div class="flex-shrink-0">${renderRevealedVoterBadge('q1', idx)}</div>
-                                                </button>
-                                            `;
-                                        }).join('')}
-                                    </div>
-                                </div>
-
-                                <!-- Frage 2: Ja/Nein-Spezialfrage -->
-                                <div class="bg-slate-950/60 border border-slate-800 rounded-xl p-3 space-y-2">
-                                    <h3 class="text-xs font-bold text-slate-200">
-                                        <span class="${me === 'maurice' ? 'text-blue-400' : 'text-amber-400'} mr-1">2.</span>${match.q2Text}
-                                    </h3>
-                                    <div class="grid grid-cols-2 gap-2">
-                                        ${YES_NO_OPTIONS.map((optLabel, idx) => {
-                                            const isSelected = !myPick && myDraft.q2 === idx;
-                                            const isWinner = isEvaluated && match.resultQ2 === idx;
-                                            return `
-                                                <button type="button" ${canVote ? `onclick="toggleUserOption('${match.id}', 2, ${idx})"` : 'disabled'}
-                                                    class="w-full px-3 py-2.5 rounded-xl text-left transition flex items-center justify-between gap-2 ${getOptionBoxClasses(isSelected, isWinner)}">
-                                                    <span class="font-bold text-xs sm:text-sm">${optLabel}</span>
-                                                    <div class="flex-shrink-0">${renderRevealedVoterBadge('q2', idx)}</div>
-                                                </button>
-                                            `;
-                                        }).join('')}
-                                    </div>
-                                </div>
-
-                                <!-- Verbindlich einloggen oder dauerhafte Bestätigung innerhalb der Spielkarte -->
-                                ${canVote ? `
-                                    <div class="pt-2.5 border-t border-slate-800 flex justify-end">
-                                        <button type="button" ${isReadyToLock ? '' : 'disabled'} onclick="confirmUserLockIn('${match.id}')"
-                                            class="w-full sm:w-auto px-5 py-2.5 rounded-xl font-bold text-xs sm:text-sm transition inline-flex items-center justify-center gap-1.5 ${lockBtnClass}">
-                                            <i data-lucide="lock" class="w-3.5 h-3.5"></i> Tipps verbindlich einloggen
-                                        </button>
-                                    </div>
-                                ` : (myPick && !isEvaluated ? `
-                                    <div class="rounded-xl ${me === 'maurice' ? 'bg-blue-950/50 border-blue-500/40 text-blue-200' : 'bg-amber-950/50 border-amber-500/40 text-amber-200'} border px-3.5 py-2.5 text-xs font-semibold flex items-center gap-2">
-                                        <i data-lucide="check-circle-2" class="w-4 h-4 ${me === 'maurice' ? 'text-blue-400' : 'text-amber-400'} flex-shrink-0"></i>
-                                        <span>Du hast deine Tipps für dieses Spiel bereits verbindlich abgegeben.</span>
-                                    </div>
-                                ` : '')}
-                            </div>
-                        `}
-                    </article>
-                `;
-            };
-
-            // Nach Datum gruppieren (nur Daten rendern, für die mindestens eine Partie vorliegt)
-            const dateGroups = [];
-            for (const match of sortedList) {
-                const dateKey = match.matchDate ? String(match.matchDate).split('T')[0] : 'ohne-datum';
-                let group = dateGroups[dateGroups.length - 1];
-                if (!group || group.dateKey !== dateKey) {
-                    group = { dateKey, items: [] };
-                    dateGroups.push(group);
-                }
-                group.items.push(match);
-            }
-
-            const groupedSectionsHtml = dateGroups.map(group => `
-                <div class="space-y-2.5">
-                    <div class="flex items-center gap-2 px-1 pt-1">
-                        <div class="inline-flex items-center gap-1.5 text-xs font-bold text-slate-300">
-                            <i data-lucide="calendar" class="w-3.5 h-3.5 ${iconColor}"></i>
-                            <span>${formatGroupDateLabel(group.dateKey)}</span>
-                        </div>
-                        <div class="h-px flex-1 bg-slate-800/80"></div>
-                    </div>
-                    <div class="space-y-3">
-                        ${group.items.map(renderSingleMatchCard).join('')}
-                    </div>
-                </div>
-            `).join('');
-
-            return `
-                ${filterBar}
-                <div class="space-y-4">${groupedSectionsHtml}</div>
-            `;
-        }
-
         // ============================================================
-        // ADMIN-FORMULAR & IMPORT
+        // ADMIN: NEUES SPIEL & SPIELPLAN-IMPORT
         // ============================================================
         function clearNewMatchFormInputs() {
             const p1 = document.getElementById('field-player1');
             const p2 = document.getElementById('field-player2');
-            const q2 = document.getElementById('field-question');
-            const dateInput = document.getElementById('field-date');
+            const q = document.getElementById('field-question');
+            const d = document.getElementById('field-date');
             if (p1) p1.value = '';
             if (p2) p2.value = '';
-            if (q2) q2.value = '';
-            if (dateInput) dateInput.value = getTodayIsoString();
+            if (q) q.value = '';
+            if (d) d.value = getTodayIsoString();
         }
 
-        function toggleNewMatchForm(force) {
-            const nextState = typeof force === 'boolean' ? force : !isNewMatchOpen;
-            if (!nextState) {
-                clearNewMatchFormInputs();
+        function clearQuestionField() {
+            const qInput = document.getElementById('field-question');
+            if (qInput) {
+                qInput.value = '';
+                qInput.focus();
             }
-            isNewMatchOpen = nextState;
-            if (isNewMatchOpen) isImportOpen = false;
-            syncAdminPanelVisibility();
-        }
-
-        function toggleImportBox(force) {
-            const nextState = typeof force === 'boolean' ? force : !isImportOpen;
-            if (!nextState) {
-                const importArea = document.getElementById('field-import-json');
-                if (importArea) importArea.value = '';
-            }
-            isImportOpen = nextState;
-            if (isImportOpen && isNewMatchOpen) {
-                isNewMatchOpen = false;
-                clearNewMatchFormInputs();
-            }
-            syncAdminPanelVisibility();
         }
 
         function syncAdminPanelVisibility() {
             const form = document.getElementById('admin-new-match-form');
-            const box = document.getElementById('admin-import-box');
-
-            if (form) form.classList.toggle('hidden', !isNewMatchOpen);
-            if (box) box.classList.toggle('hidden', !isImportOpen);
-            updateLucideIcons();
+            const importBox = document.getElementById('admin-import-box');
+            if (form) form.classList.toggle('hidden', !isNewMatchFormOpen);
+            if (importBox) importBox.classList.toggle('hidden', !isImportBoxOpen);
         }
 
-        function clearQuestionField() {
-            const input = document.getElementById('field-question');
-            if (input) {
-                input.value = '';
-                input.focus();
+        function toggleNewMatchForm(forceState) {
+            isNewMatchFormOpen = typeof forceState === 'boolean' ? forceState : !isNewMatchFormOpen;
+            if (isNewMatchFormOpen) {
+                isImportBoxOpen = false;
+                clearNewMatchFormInputs();
+            } else {
+                clearNewMatchFormInputs();
             }
+            syncAdminPanelVisibility();
+            if (window.lucide) lucide.createIcons();
         }
 
-        function handleCreateMatch(e) {
-            e.preventDefault();
+        function toggleImportBox(forceState) {
+            isImportBoxOpen = typeof forceState === 'boolean' ? forceState : !isImportBoxOpen;
+            if (isImportBoxOpen) {
+                isNewMatchFormOpen = false;
+                clearNewMatchFormInputs();
+                const ta = document.getElementById('field-import-json');
+                if (ta) ta.value = '';
+            } else {
+                const ta = document.getElementById('field-import-json');
+                if (ta) ta.value = '';
+            }
+            syncAdminPanelVisibility();
+            if (window.lucide) lucide.createIcons();
+        }
+
+        function handleCreateMatch(event) {
+            event.preventDefault();
             if (activeRole !== 'admin') return;
 
-            const p1 = document.getElementById('field-player1').value.trim();
-            const p2 = document.getElementById('field-player2').value.trim();
-            const dateVal = document.getElementById('field-date').value || getTodayIsoString();
-            const q2 = document.getElementById('field-question').value.trim();
+            const player1 = document.getElementById('field-player1').value.trim();
+            const player2 = document.getElementById('field-player2').value.trim();
+            const matchDate = document.getElementById('field-date').value || getTodayIsoString();
+            const q2Text = document.getElementById('field-question').value.trim();
 
-            if (!p1 || !p2 || !q2) {
+            if (!player1 || !player2 || !q2Text) {
                 return;
             }
 
             const newMatch = {
                 id: 'match_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
-                player1: p1,
-                player2: p2,
-                matchDate: dateVal,
-                q2Text: q2,
+                player1,
+                player2,
+                matchDate,
+                q2Text,
                 picks: {},
                 evaluated: false,
                 isFinished: false,
@@ -1415,6 +1014,7 @@
             };
 
             persistMatches([...matches, newMatch]);
+            fbPut(`${FIREBASE_NODE}/${newMatch.id}`, newMatch);
             clearNewMatchFormInputs();
             toggleNewMatchForm(false);
         }
@@ -1423,85 +1023,547 @@
             if (activeRole !== 'admin') return;
             const raw = document.getElementById('field-import-json').value.trim();
             if (!raw) return;
+
             try {
                 const parsed = JSON.parse(raw);
                 const list = Array.isArray(parsed) ? parsed : [parsed];
-                const valid = [];
-
-                for (const item of list) {
-                    if (!item || !item.player1 || !item.player2) continue;
-                    const evalFlag = Boolean(item.evaluated || item.isFinished);
-                    valid.push({
-                        id: item.id || ('match_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7)),
-                        player1: String(item.player1),
-                        player2: String(item.player2),
-                        matchDate: String(item.matchDate || getTodayIsoString()).split('T')[0],
-                        q2Text: String(item.q2Text || 'Spielt mindestens ein Spieler einen 3-Dart-Average über 98,5?'),
-                        picks: item.picks && typeof item.picks === 'object' ? item.picks : {},
-                        evaluated: evalFlag,
-                        isFinished: evalFlag,
-                        resultQ1: typeof item.resultQ1 === 'number' ? item.resultQ1 : null,
-                        resultQ2: typeof item.resultQ2 === 'number' ? item.resultQ2 : null,
-                        hidden: Boolean(item.hidden),
-                        createdAt: item.createdAt || new Date().toISOString()
-                    });
-                }
+                const valid = list
+                    .filter(item => item && item.player1 && item.player2)
+                    .map((item, idx) => ({
+                        id: 'match_' + Date.now() + '_' + idx + '_' + Math.random().toString(36).slice(2, 5),
+                        player1: String(item.player1).trim(),
+                        player2: String(item.player2).trim(),
+                        matchDate: String(item.matchDate || getTodayIsoString()),
+                        q2Text: String(item.q2Text || 'Spielt mindestens ein Spieler einen 3-Dart-Average über 98,5?').trim(),
+                        picks: {},
+                        evaluated: false,
+                        isFinished: false,
+                        resultQ1: null,
+                        resultQ2: null,
+                        hidden: false,
+                        createdAt: new Date().toISOString()
+                    }));
 
                 if (valid.length === 0) return;
 
                 persistMatches([...matches, ...valid]);
+                const patchObj = {};
+                valid.forEach(item => {
+                    patchObj[item.id] = item;
+                });
+                fbPatch(FIREBASE_NODE, patchObj);
                 document.getElementById('field-import-json').value = '';
                 toggleImportBox(false);
             } catch (err) {}
         }
 
         // ============================================================
-        // RENDER-SCHLEIFE & START
+        // RENDERING: ISOLIERTE LIVE-TABELLE FÜR MAURICE & JOHANN
         // ============================================================
-        function renderStandings() {
-            ['maurice', 'johann'].forEach(role => {
-                const el = document.getElementById(`standings-container-${role}`);
-                if (!el) return;
-                const prevScroller = document.getElementById(`table-scroller-${role}`);
-                const prevLeft = prevScroller ? prevScroller.scrollLeft : 0;
-                el.innerHTML = renderStandingsForRole(role);
-                const nextScroller = document.getElementById(`table-scroller-${role}`);
-                if (nextScroller && prevLeft > 0) {
-                    nextScroller.scrollLeft = prevLeft;
-                }
-            });
+        function renderStandingsForRole(role) {
+            const container = document.getElementById(`standings-container-${role}`);
+            if (!container) return;
+
+            const stats = computeLeaderboardStats();
+
+            const rowsHtml = stats.map((player, index) => {
+                const rank = (index > 0 && player.points === stats[0].points && player.quote === stats[0].quote)
+                    ? 1
+                    : index + 1;
+                const isSelf = player.key === role;
+                const displayName = isSelf ? 'Du' : player.name;
+                const badgeClass = player.key === 'maurice'
+                    ? 'bg-blue-600 text-white'
+                    : 'bg-amber-500 text-slate-950';
+                const rowHighlight = isSelf
+                    ? 'bg-blue-950/25'
+                    : '';
+
+                return `
+                    <tr class="border-b border-slate-800/80 last:border-b-0 ${rowHighlight}">
+                        <td class="py-3 px-2 sm:px-3 text-center">
+                            <span class="w-6 h-6 rounded-full inline-flex items-center justify-center text-xs font-extrabold bg-slate-800 text-slate-300">
+                                ${rank}
+                            </span>
+                        </td>
+                        <td class="py-3 px-2 sm:px-3 text-center">
+                            <span class="inline-flex items-center justify-center px-3 py-1 rounded-xl text-xs font-bold ${badgeClass}">
+                                ${escapeHtml(displayName)}
+                            </span>
+                        </td>
+                        <td class="py-3 px-2 sm:px-3 text-center">
+                            <span class="font-display text-lg font-bold text-white">${player.points}</span>
+                        </td>
+                        <td class="py-3 px-2 sm:px-3 text-center">
+                            <span class="font-display text-lg font-bold text-slate-200">${player.tipsCount}</span>
+                        </td>
+                        <td class="py-3 px-2 sm:px-3 text-center">
+                            <span class="inline-flex items-center justify-center px-2 py-0.5 rounded-lg bg-slate-800 text-slate-200 text-[11px] font-bold">
+                                ${player.quote} %
+                            </span>
+                        </td>
+                    </tr>
+                `;
+            }).join('');
+
+            container.innerHTML = `
+                <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-4 sm:p-5 shadow-xl">
+                    <div class="flex items-center justify-center mb-3.5">
+                        <h2 class="font-display text-lg sm:text-xl font-bold uppercase tracking-wide text-white flex items-center justify-center gap-2">
+                            <i data-lucide="trophy" class="w-5 h-5 text-amber-400"></i> Live-Tabelle
+                        </h2>
+                    </div>
+
+                    <div class="overflow-x-auto rounded-xl border border-slate-800 bg-slate-950/60">
+                        <table class="w-full min-w-[330px] text-center border-collapse">
+                            <thead>
+                                <tr class="border-b border-slate-800 bg-slate-900/90 text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                                    <th class="py-2.5 px-2 sm:px-3 text-center">Rang</th>
+                                    <th class="py-2.5 px-2 sm:px-3 text-center">Spieler</th>
+                                    <th class="py-2.5 px-2 sm:px-3 text-center">Punkte</th>
+                                    <th class="py-2.5 px-2 sm:px-3 text-center">Tipps</th>
+                                    <th class="py-2.5 px-2 sm:px-3 text-center">Quote</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                ${rowsHtml}
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            `;
         }
 
-        function renderMatches() {
-            ['maurice', 'johann', 'admin'].forEach(role => {
-                const el = document.getElementById(`matches-container-${role}`);
-                if (el) {
-                    el.innerHTML = renderMatchesForRole(role);
-                }
-            });
-            updateLucideIcons();
+        // ============================================================
+        // BADGES & OPTIONEN FÜR MATCH-KARTEN
+        // ============================================================
+        function renderPlayerPickBadges(match, questionIndex, optionIndex) {
+            const field = questionIndex === 1 ? 'q1' : 'q2';
+            const mauricePicked = match.picks?.maurice?.[field] === optionIndex;
+            const johannPicked = match.picks?.johann?.[field] === optionIndex;
+
+            if (!mauricePicked && !johannPicked) return '';
+
+            if (mauricePicked && johannPicked) {
+                return `
+                    <span class="relative inline-flex items-center justify-center px-2.5 py-0.5 rounded-full text-[11px] font-extrabold overflow-hidden shadow shrink-0 select-none">
+                        <span class="absolute inset-y-0 left-0 w-1/2 bg-blue-600"></span>
+                        <span class="absolute inset-y-0 right-0 w-1/2 bg-amber-500"></span>
+                        <span class="relative z-10 text-white tracking-wide [text-shadow:0_1px_2px_rgba(0,0,0,0.85)]">Beide</span>
+                    </span>
+                `;
+            }
+
+            if (mauricePicked) {
+                return `
+                    <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-blue-600 text-white shadow shrink-0">
+                        Maurice
+                    </span>
+                `;
+            }
+
+            return `
+                <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-500 text-slate-950 shadow shrink-0">
+                    Johann
+                </span>
+            `;
         }
 
+        function renderOptionBox(match, role, questionIndex, optionIndex, optionLabel) {
+            const isAdmin = role === 'admin';
+            const field = questionIndex === 1 ? 'q1' : 'q2';
+            const resField = questionIndex === 1 ? 'resultQ1' : 'resultQ2';
+
+            const userPickObj = !isAdmin ? match.picks?.[role] : null;
+            const isUserLocked = Boolean(userPickObj);
+            const userDraftVal = !isAdmin ? drafts[role]?.[match.id]?.[field] : undefined;
+            const selectedByUser = isUserLocked ? userPickObj[field] === optionIndex : userDraftVal === optionIndex;
+
+            const adminDraftVal = adminDrafts[match.id]?.[resField];
+            const activeResultVal = match.evaluated ? match[resField] : adminDraftVal;
+            const isOfficialResult = activeResultVal === optionIndex;
+
+            let borderClasses = 'border-slate-800 bg-slate-950/90 text-slate-200 hover:border-slate-700';
+
+            if (match.evaluated) {
+                if (isOfficialResult) {
+                    borderClasses = 'border-emerald-500 bg-emerald-500/15 text-white shadow-[0_0_0_1px_rgba(16,185,129,0.35)]';
+                } else if (!isAdmin && selectedByUser) {
+                    borderClasses = 'border-rose-500 bg-rose-500/15 text-slate-300';
+                } else {
+                    borderClasses = 'border-slate-800/80 bg-slate-950/60 text-slate-500';
+                }
+            } else if (isAdmin) {
+                if (isOfficialResult) {
+                    borderClasses = 'border-violet-400 bg-violet-600/20 text-white shadow-[0_0_0_1px_rgba(167,139,250,0.4)]';
+                }
+            } else if (isUserLocked) {
+                if (selectedByUser) {
+                    borderClasses = role === 'maurice'
+                        ? 'border-blue-500/60 bg-blue-950/30 text-slate-300 opacity-65'
+                        : 'border-amber-500/60 bg-amber-950/30 text-slate-300 opacity-65';
+                } else {
+                    borderClasses = 'border-slate-800/70 bg-slate-950/50 text-slate-500 opacity-60';
+                }
+            } else if (selectedByUser) {
+                borderClasses = role === 'maurice'
+                    ? 'border-blue-500 bg-blue-600/20 text-white shadow-[0_0_0_1px_rgba(59,130,246,0.4)]'
+                    : 'border-amber-400 bg-amber-500/20 text-white shadow-[0_0_0_1px_rgba(251,191,36,0.4)]';
+            }
+
+            const hasMaurice = Boolean(match.picks && match.picks.maurice);
+            const hasJohann = Boolean(match.picks && match.picks.johann);
+            const canClick = !match.evaluated && (
+                (isAdmin && hasMaurice && hasJohann) ||
+                (!isAdmin && !isUserLocked)
+            );
+            const clickHandler = isAdmin
+                ? `onclick="toggleAdminResultOption('${match.id}', ${questionIndex}, ${optionIndex})"`
+                : `onclick="selectDraftOption('${match.id}', ${questionIndex}, ${optionIndex})"`;
+
+            const badgesHtml = (match.evaluated || isAdmin || isUserLocked)
+                ? renderPlayerPickBadges(match, questionIndex, optionIndex)
+                : '';
+
+            return `
+                <button type="button" ${canClick ? clickHandler : 'disabled'}
+                    class="w-full text-left px-3.5 py-2.5 rounded-xl border transition flex items-center justify-between gap-2 ${borderClasses} ${canClick ? 'cursor-pointer' : 'cursor-not-allowed'}">
+                    <span class="text-xs sm:text-sm font-semibold truncate">${escapeHtml(optionLabel)}</span>
+                    <div class="flex items-center gap-1.5 shrink-0">
+                        ${badgesHtml}
+                    </div>
+                </button>
+            `;
+        }
+
+        // ============================================================
+        // RENDERING: ISOLIERTE PARTIEN-LISTE PRO BEREICH
+        // ============================================================
+        function renderMatchesForRole(role) {
+            const container = document.getElementById(`matches-container-${role}`);
+            if (!container) return;
+
+            const isAdmin = role === 'admin';
+            const visibleMatches = isAdmin ? matches : matches.filter(m => !m.hidden);
+            const currentFilter = activeFilters[role] || 'all';
+
+            const openCount = visibleMatches.filter(m => !m.evaluated).length;
+            const evalCount = visibleMatches.filter(m => m.evaluated).length;
+
+            const filteredMatches = visibleMatches.filter(m => {
+                if (currentFilter === 'open') return !m.evaluated;
+                if (currentFilter === 'evaluated') return m.evaluated;
+                return true;
+            });
+
+            const sortedMatches = [...filteredMatches].sort((a, b) => {
+                const dateA = String(a.matchDate || '9999-12-31');
+                const dateB = String(b.matchDate || '9999-12-31');
+                if (dateA !== dateB) return dateA.localeCompare(dateB);
+                return String(a.createdAt || '').localeCompare(String(b.createdAt || ''));
+            });
+
+            const activeFilterBtn = role === 'maurice'
+                ? 'bg-blue-600 text-white shadow'
+                : (role === 'johann' ? 'bg-amber-500 text-slate-950 shadow' : 'bg-violet-600 text-white shadow');
+            const inactiveFilterBtn = 'text-slate-400 hover:text-white';
+
+            const headerIconColor = role === 'maurice'
+                ? 'text-blue-400'
+                : (role === 'johann' ? 'text-amber-400' : 'text-violet-400');
+
+            const filterBarHtml = `
+                <div class="flex flex-col items-center justify-center gap-2.5 text-center">
+                    <h2 class="font-display text-lg sm:text-xl font-bold uppercase tracking-wide text-white flex items-center justify-center gap-2">
+                        <i data-lucide="swords" class="w-5 h-5 ${headerIconColor}"></i> Partien
+                    </h2>
+                    <div class="inline-flex items-center justify-center bg-slate-900 border border-slate-800 rounded-xl p-1 text-xs font-semibold">
+                        <button type="button" onclick="setFilterForRole('${role}', 'all')" class="px-3 py-1 rounded-lg transition cursor-pointer ${currentFilter === 'all' ? activeFilterBtn : inactiveFilterBtn}">
+                            Alle (${visibleMatches.length})
+                        </button>
+                        <button type="button" onclick="setFilterForRole('${role}', 'open')" class="px-3 py-1 rounded-lg transition cursor-pointer ${currentFilter === 'open' ? activeFilterBtn : inactiveFilterBtn}">
+                            Offen (${openCount})
+                        </button>
+                        <button type="button" onclick="setFilterForRole('${role}', 'evaluated')" class="px-3 py-1 rounded-lg transition cursor-pointer ${currentFilter === 'evaluated' ? activeFilterBtn : inactiveFilterBtn}">
+                            Ausgewertet (${evalCount})
+                        </button>
+                    </div>
+                </div>
+            `;
+
+            if (sortedMatches.length === 0) {
+                container.innerHTML = `
+                    ${filterBarHtml}
+                    <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-8 text-center">
+                        <p class="text-slate-300 font-semibold text-sm">Aktuell sind keine Partien in dieser Ansicht vorhanden.</p>
+                    </div>
+                `;
+                return;
+            }
+
+            const renderSingleMatchCard = (match) => {
+                const expanded = isMatchExpanded(role, match.id);
+                const p1Last = extractLastName(match.player1);
+                const p2Last = extractLastName(match.player2);
+
+                const hasMaurice = Boolean(match.picks && match.picks.maurice);
+                const hasJohann = Boolean(match.picks && match.picks.johann);
+                const bothPicked = hasMaurice && hasJohann;
+
+                const selfLocked = !isAdmin && Boolean(match.picks && match.picks[role]);
+                const otherRole = role === 'maurice' ? 'johann' : 'maurice';
+                const otherName = role === 'maurice' ? 'Johann' : 'Maurice';
+                const otherLocked = !isAdmin && Boolean(match.picks && match.picks[otherRole]);
+
+                const vsBadgeClass = role === 'maurice'
+                    ? 'bg-blue-600/20 text-blue-400 border border-blue-500/30'
+                    : (role === 'johann'
+                        ? 'bg-amber-500/20 text-amber-400 border border-amber-500/30'
+                        : 'bg-violet-600/20 text-violet-400 border border-violet-500/30');
+
+                const collapsedIndicatorHtml = (() => {
+                    if (isAdmin) {
+                        return bothPicked
+                            ? '<span class="text-emerald-400 font-bold text-sm" title="Beide haben getippt">✓</span>'
+                            : '<span class="text-amber-400 font-bold text-base leading-none" title="Wartet auf Tipps">&bull;</span>';
+                    }
+                    return selfLocked
+                        ? '<span class="text-emerald-400 font-bold text-sm" title="Tipps abgegeben">✓</span>'
+                        : '<span class="text-amber-400 font-bold text-base leading-none" title="Noch offen">&bull;</span>';
+                })();
+
+                const metaPillBase = 'h-8 px-2.5 rounded-lg bg-slate-950 border border-slate-800 inline-flex items-center justify-center gap-1.5 text-xs font-semibold text-slate-300 shrink-0 whitespace-nowrap';
+
+                const metaBarHtml = isAdmin
+                    ? `
+                        <div class="flex items-center justify-start gap-2 mt-2.5">
+                            <span class="${metaPillBase}">
+                                <span>Maurice</span>
+                                ${hasMaurice
+                                    ? '<span class="text-emerald-400 font-bold text-xs">✓</span>'
+                                    : '<span class="text-amber-400 font-bold text-sm leading-none">&bull;</span>'}
+                            </span>
+                            <span class="${metaPillBase}">
+                                <span>Johann</span>
+                                ${hasJohann
+                                    ? '<span class="text-emerald-400 font-bold text-xs">✓</span>'
+                                    : '<span class="text-amber-400 font-bold text-sm leading-none">&bull;</span>'}
+                            </span>
+                        </div>
+                    `
+                    : `
+                        <div class="flex items-center justify-start gap-2 mt-2.5">
+                            <span class="${metaPillBase}">
+                                <i data-lucide="calendar" class="w-3.5 h-3.5 text-slate-400 shrink-0"></i>
+                                <span>${formatGermanDate(match.matchDate)}</span>
+                            </span>
+                            <span class="${metaPillBase}">
+                                <span>Du</span>
+                                ${selfLocked
+                                    ? '<span class="text-emerald-400 font-bold text-xs">✓</span>'
+                                    : '<span class="text-amber-400 font-bold text-sm leading-none">&bull;</span>'}
+                            </span>
+                            <span class="${metaPillBase}">
+                                <span>${otherName}</span>
+                                ${otherLocked
+                                    ? '<span class="text-emerald-400 font-bold text-xs">✓</span>'
+                                    : '<span class="text-amber-400 font-bold text-sm leading-none">&bull;</span>'}
+                            </span>
+                        </div>
+                    `;
+
+                let footerHtml = '';
+                if (!isAdmin) {
+                    if (!match.evaluated && !selfLocked) {
+                        const userDraft = drafts[role]?.[match.id] || {};
+                        const canConfirm = typeof userDraft.q1 === 'number' && typeof userDraft.q2 === 'number';
+                        const btnColor = role === 'maurice'
+                            ? 'bg-blue-600 hover:bg-blue-500 text-white'
+                            : 'bg-amber-500 hover:bg-amber-400 text-slate-950';
+
+                        footerHtml = `
+                            <div class="pt-3 border-t border-slate-800/80 flex items-center justify-end">
+                                <button type="button" onclick="confirmUserLockIn('${match.id}')" ${canConfirm ? '' : 'disabled'}
+                                    class="w-full sm:w-auto px-4 py-2 rounded-xl text-xs font-bold transition shadow-md ${canConfirm ? `${btnColor} cursor-pointer` : 'bg-slate-800 text-slate-500 cursor-not-allowed'}">
+                                    Tipps verbindlich einloggen
+                                </button>
+                            </div>
+                        `;
+                    } else if (!match.evaluated && selfLocked) {
+                        const bannerTheme = role === 'maurice'
+                            ? 'bg-blue-500/10 border-blue-500/30 text-blue-300'
+                            : 'bg-amber-500/10 border-amber-500/30 text-amber-300';
+                        footerHtml = `
+                            <div class="pt-3 border-t border-slate-800/80">
+                                <div class="px-3.5 py-2.5 rounded-xl border ${bannerTheme} text-xs font-semibold flex items-center justify-center gap-2 text-center">
+                                    <i data-lucide="check-circle-2" class="w-4 h-4 shrink-0"></i>
+                                    <span>Du hast deine Tipps für dieses Spiel bereits verbindlich abgegeben.</span>
+                                </div>
+                            </div>
+                        `;
+                    }
+                } else {
+                    const draft = adminDrafts[match.id] || {};
+                    const hasRes1 = typeof draft.resultQ1 === 'number' || typeof match.resultQ1 === 'number';
+                    const hasRes2 = typeof draft.resultQ2 === 'number' || typeof match.resultQ2 === 'number';
+                    const canEval = bothPicked && hasRes1 && hasRes2;
+
+                    footerHtml = `
+                        <div class="pt-3 border-t border-slate-800/80 space-y-2.5">
+                            ${match.evaluated
+                                ? `<div class="px-3 py-2 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs font-semibold flex items-center justify-center gap-2 text-center">
+                                        <i data-lucide="check-circle-2" class="w-4 h-4 shrink-0"></i>
+                                        <span>Tippspiel ausgewertet &amp; Live-Tabelle aktualisiert</span>
+                                   </div>`
+                                : (!bothPicked
+                                    ? `<div class="px-3 py-2 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-300 text-xs font-semibold flex items-center justify-center gap-2 text-center">
+                                            <i data-lucide="clock" class="w-4 h-4 shrink-0"></i>
+                                            <span>Auswertung erst möglich, wenn beide ihre Tipps abgegeben haben.</span>
+                                       </div>`
+                                    : '')
+                            }
+
+                            <div class="flex flex-wrap items-center justify-between gap-2">
+                                ${!match.evaluated ? `
+                                    <button type="button" onclick="evaluateMatch('${match.id}')" ${canEval ? '' : 'disabled'}
+                                        class="px-3.5 py-2 rounded-xl text-xs font-bold transition inline-flex items-center gap-1.5 ${canEval ? 'bg-emerald-600 hover:bg-emerald-500 text-white shadow cursor-pointer' : 'bg-slate-800 text-slate-500 cursor-not-allowed'}">
+                                        <i data-lucide="check-check" class="w-3.5 h-3.5"></i>
+                                        <span>Auswerten &amp; Speichern</span>
+                                    </button>
+                                ` : ''}
+
+                                <div class="flex flex-wrap items-center gap-1.5 ml-auto">
+                                    <button type="button" onclick="resetMatchPicksAndResult('${match.id}')" class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-semibold transition cursor-pointer">
+                                        Eingaben und Auswertung zurücksetzen
+                                    </button>
+                                    <button type="button" onclick="toggleMatchVisibility('${match.id}')" class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-semibold transition cursor-pointer">
+                                        ${match.hidden ? 'Einblenden' : 'Ausblenden'}
+                                    </button>
+                                    <button type="button" onclick="deleteMatch('${match.id}')" class="p-1.5 rounded-lg bg-rose-950/60 hover:bg-rose-600 text-rose-300 hover:text-white transition cursor-pointer" title="Löschen">
+                                        <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    `;
+                }
+
+                return `
+                    <article class="bg-slate-900/90 border ${match.hidden && isAdmin ? 'border-slate-700/70 opacity-75' : 'border-slate-800'} rounded-2xl shadow-xl overflow-hidden transition">
+                        <button type="button" onclick="toggleMatchExpand('${role}', '${match.id}')"
+                            class="w-full text-left px-4 py-3.5 hover:bg-slate-800/35 transition cursor-pointer block">
+                            <div class="grid grid-cols-[1fr_auto_1fr] items-center gap-2">
+                                <span class="font-display text-base sm:text-lg font-bold tracking-wide text-white text-right truncate">
+                                    ${escapeHtml(p1Last)}
+                                </span>
+                                <span class="px-2 py-0.5 rounded-md text-[11px] font-bold uppercase tracking-wider ${vsBadgeClass} shrink-0">
+                                    vs.
+                                </span>
+                                <div class="flex items-center justify-between gap-2 min-w-0">
+                                    <span class="font-display text-base sm:text-lg font-bold tracking-wide text-white text-left truncate">
+                                        ${escapeHtml(p2Last)}
+                                    </span>
+                                    <div class="flex items-center gap-1.5 shrink-0">
+                                        ${match.hidden && isAdmin ? '<span class="px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 text-[10px] font-bold uppercase">Versteckt</span>' : ''}
+                                        ${!expanded ? collapsedIndicatorHtml : ''}
+                                    </div>
+                                </div>
+                            </div>
+
+                            ${expanded ? metaBarHtml : ''}
+                        </button>
+
+                        ${expanded ? `
+                            <div class="px-4 pb-4 pt-3 border-t border-slate-800/80 space-y-4">
+                                <!-- 1. Frage: Wer gewinnt die Partie? -->
+                                <div class="space-y-2">
+                                    <p class="text-xs font-bold uppercase tracking-wider text-slate-400">1. Wer gewinnt die Partie?</p>
+                                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                        ${renderOptionBox(match, role, 1, 0, match.player1)}
+                                        ${renderOptionBox(match, role, 1, 1, match.player2)}
+                                    </div>
+                                </div>
+
+                                <!-- 2. Frage: Spezialfrage (Ja / Nein) -->
+                                <div class="space-y-2">
+                                    <p class="text-xs sm:text-sm font-semibold text-slate-100 leading-snug">
+                                        <span class="text-slate-400 font-bold uppercase tracking-wider text-xs mr-1">2.</span>
+                                        ${escapeHtml(match.q2Text)}
+                                    </p>
+                                    <div class="grid grid-cols-2 gap-2">
+                                        ${renderOptionBox(match, role, 2, 0, YES_NO_OPTIONS[0])}
+                                        ${renderOptionBox(match, role, 2, 1, YES_NO_OPTIONS[1])}
+                                    </div>
+                                </div>
+
+                                ${footerHtml}
+                            </div>
+                        ` : ''}
+                    </article>
+                `;
+            };
+
+            const groupedByDate = [];
+            sortedMatches.forEach(m => {
+                const key = String(m.matchDate || '');
+                let group = groupedByDate.find(g => g.dateKey === key);
+                if (!group) {
+                    group = { dateKey: key, items: [] };
+                    groupedByDate.push(group);
+                }
+                group.items.push(m);
+            });
+
+            const groupsHtml = groupedByDate.map(group => `
+                <div class="space-y-2.5 pt-1">
+                    <div class="flex items-center gap-2 px-1">
+                        <span class="inline-flex items-center gap-1.5 text-xs font-bold tracking-wide text-slate-300">
+                            <i data-lucide="calendar" class="w-3.5 h-3.5 ${headerIconColor}"></i>
+                            <span>${formatGermanDayHeading(group.dateKey)}</span>
+                        </span>
+                        <div class="h-px bg-slate-800/90 flex-1"></div>
+                    </div>
+                    <div class="space-y-3">
+                        ${group.items.map(renderSingleMatchCard).join('')}
+                    </div>
+                </div>
+            `).join('');
+
+            container.innerHTML = filterBarHtml + groupsHtml;
+        }
+
+        // ============================================================
+        // HAUPT-RENDERING & INITIALISIERUNG
+        // ============================================================
         function renderApp() {
-            renderStandings();
-            renderMatches();
+            if (activeRole === 'maurice') {
+                renderStandingsForRole('maurice');
+                renderMatchesForRole('maurice');
+            } else if (activeRole === 'johann') {
+                renderStandingsForRole('johann');
+                renderMatchesForRole('johann');
+            } else {
+                renderMatchesForRole('admin');
+            }
+
+            if (window.lucide) {
+                lucide.createIcons();
+            }
         }
 
         function initApp() {
             matches = loadMatchesFromStorage();
+            lastSyncedJson = JSON.stringify(matches);
             activeRole = getInitialRole();
             const dateInput = document.getElementById('field-date');
             if (dateInput) dateInput.value = getTodayIsoString();
             syncAdminPanelVisibility();
             updateHeaderTheme();
             renderApp();
+            startFirebaseLiveSync();
         }
 
-        if (document.readyState === 'loading') {
-            document.addEventListener('DOMContentLoaded', initApp);
-        } else {
-            initApp();
-        }
+        window.addEventListener('DOMContentLoaded', initApp);
     </script>
 </body>
 </html>
